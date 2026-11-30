@@ -1,0 +1,4 @@
+*.img
+!device/**/*.img
+out/
+.repo/
