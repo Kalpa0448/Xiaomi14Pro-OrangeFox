@@ -1,0 +1,483 @@
+--- system/vold/Decrypt.cpp.bak-tiedprofile	2026-12-01 22:20:29.186626853 +0800
++++ system/vold/Decrypt.cpp	2026-12-01 23:32:47.923882909 +0800
+@@ -31,6 +31,7 @@
+ #include "cutils/properties.h"
+ 
+ #include <openssl/sha.h>
++#include <openssl/hmac.h>
+ #include <openssl/aes.h>
+ #include <openssl/evp.h>
+ #include <openssl/rand.h>
+@@ -473,6 +474,12 @@
+ #define PASSWORD_TOKEN_SIZE 32
+ #define GK_ERROR *gkResponse = GKResponse::error(), Status::ok()
+ 
++	/* [kalpa] 缓存父用户解出的 synthetic password，供后续取 auth token 使用 */
++	static unsigned char g_parent_sp[SHA512_DIGEST_LENGTH];
++	static int g_parent_sp_len = 0;
++	static int g_parent_sp_version = 0;
++	static int g_parent_sp_user = -1;
++
+ 	ks2::KeyDescriptor keyDescriptor(const std::string& alias) {
+ 		return {
+ 			.domain = ks2::Domain::SELINUX,
+@@ -638,6 +645,16 @@
+ 			free(personalized_application_id);
+ 			free(keystore_result);
+ 			int secret_key_real_size = actual_size - 16;
++			/* [kalpa] 保存 SP，供 tied profile 取 auth token */
++			if (secret_key_real_size > 0) {
++				g_parent_sp_len = (secret_key_real_size > (int)sizeof(g_parent_sp))
++					? (int)sizeof(g_parent_sp) : secret_key_real_size;
++				memcpy(g_parent_sp, secret_key, g_parent_sp_len);
++				g_parent_sp_version = *synthetic_password_version;
++				g_parent_sp_user = user_id;
++				printf("SPCache: stored SP (%d bytes, version %d) for user %d\n",
++					g_parent_sp_len, g_parent_sp_version, g_parent_sp_user);
++			}
+ 			// printf("secret key:  "); output_hex((const unsigned char*)secret_key, secret_key_real_size); printf("\n");
+ 			// The payload data from the keystore update is further personalized at https://android.googlesource.com/platform/frameworks/base/+/android-8.0.0_r23/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java#153
+ 			// We now have the disk decryption key!
+@@ -1106,4 +1123,408 @@
+ 	}
+ 	return true;
+ }
++
++
++/* ==== [kalpa] 小米分身（tied profile，如 XSpace 的 user 999）解密支持 ====
++ * 与父用户共用锁屏凭据的副用户，其真实凭据由系统用 keystore 里的
++ * profile_key_name_decrypt_<user>.<handle> 加密后写入
++ * /data/system_de/<user>/spblob/<handle>.profile_pwd
++ * TWRP 原流程只会拿用户输入的密码直接去解该用户的 weaver，必然失败。
++ * 这里补上 AOSP 的那条路：
++ *   1) 用父用户密码向 gatekeeper 验证，拿 auth token 交给 keystore2
++ *   2) 取 profile key，AES-GCM 解 .profile_pwd，得到该用户的凭据
++ *   3) 调用方再用该凭据走正常 Decrypt_User 流程
++ */
++
++// [kalpa] 前置声明：用 SP 取 auth token（定义在文件末尾）
++static bool gkauth_from_sp(const userid_t user_id);
++
++static bool gkauth_add_token(const userid_t user_id, const std::string& Password) {
++	if (Password == "!")
++		return false;
++
++	std::string spblob_dir = "/data/system_de/" + std::to_string(user_id) + "/spblob/";
++	DIR* dir = opendir(spblob_dir.c_str());
++	if (!dir) {
++		printf("GKAuth: cannot open %s\n", spblob_dir.c_str());
++		return false;
++	}
++
++	bool authorized = false;
++	struct dirent* entry;
++	while (!authorized && (entry = readdir(dir)) != nullptr) {
++		std::string name = entry->d_name;
++		if (name.size() < 5 || name.compare(name.size() - 4, 4, ".pwd") != 0)
++			continue;
++		std::string handle = name.substr(0, name.size() - 4);
++		password_data_struct pwd;
++		pwd.salt = nullptr;
++		pwd.salt_len = 0;
++		pwd.password_handle = nullptr;
++		pwd.handle_len = 0;
++		if (!Get_Password_Data(spblob_dir, handle, &pwd)) {
++			Free_Return(false, nullptr, &pwd);
++			continue;
++		}
++		if (pwd.handle_len <= 0) {
++			printf("GKAuth: protector %s has no gatekeeper handle\n", handle.c_str());
++			Free_Return(false, nullptr, &pwd);
++			continue;
++		}
++		printf("GKAuth: trying protector %s (handle_len=%d)\n", handle.c_str(), pwd.handle_len);
++
++		unsigned char password_token[PASSWORD_TOKEN_SIZE];
++		if (!Get_Password_Token(&pwd, Password, password_token)) {
++			Free_Return(false, nullptr, &pwd);
++			continue;
++		}
++		void* gk_pwd_token = PersonalizedHashBinary(PERSONALIZATION_USER_GK_AUTH,
++			(char*)&password_token[0], PASSWORD_TOKEN_SIZE);
++		if (!gk_pwd_token) {
++			Free_Return(false, nullptr, &pwd);
++			continue;
++		}
++
++		android::hardware::hidl_vec<uint8_t> pwd_handle_hidl;
++		pwd_handle_hidl.setToExternal((uint8_t*)pwd.password_handle, pwd.handle_len);
++		android::hardware::hidl_vec<uint8_t> gk_pwd_token_hidl;
++		gk_pwd_token_hidl.setToExternal((uint8_t*)gk_pwd_token, SHA512_DIGEST_LENGTH);
++
++		GKResponse gkResponse;
++		constexpr const char gatekeeperServiceName[] = "android.hardware.gatekeeper.IGatekeeper/default";
++		std::shared_ptr<AidlIGatekeeper> aidl_gk_device;
++		android::sp<android::hardware::gatekeeper::V1_0::IGatekeeper> gk_device;
++		if (AServiceManager_isDeclared(gatekeeperServiceName)) {
++			::ndk::SpAIBinder gkBinder(AServiceManager_waitForService(gatekeeperServiceName));
++			aidl_gk_device = AidlIGatekeeper::fromBinder(gkBinder);
++		}
++		if (!aidl_gk_device)
++			gk_device = ::android::hardware::gatekeeper::V1_0::IGatekeeper::getService();
++
++		if (aidl_gk_device) {
++			AidlGatekeeperVerifyResp rsp;
++			auto result = aidl_gk_device->verify(fakeUid(user_id), 0, pwd_handle_hidl,
++				gk_pwd_token_hidl, &rsp);
++			if (result.isOk() && rsp.statusCode >= AidlIGatekeeper::STATUS_OK) {
++				printf("GKAuth: gatekeeper ok (aidl)\n");
++				gkResponse = GKResponse::ok(authToken2AidlVec(rsp.hardwareAuthToken));
++			} else {
++				printf("GKAuth: gatekeeper failed (aidl status=%d)\n", (int)rsp.statusCode);
++			}
++		} else if (gk_device) {
++			android::hardware::Return<void> hwRet = gk_device->verify(fakeUid(user_id), 0,
++				pwd_handle_hidl, gk_pwd_token_hidl,
++				[&gkResponse](const GatekeeperResponse& rsp) {
++					if (rsp.code >= android::hardware::gatekeeper::V1_0::GatekeeperStatusCode::STATUS_OK) {
++						printf("GKAuth: gatekeeper ok (hidl)\n");
++						gkResponse = GKResponse::ok({rsp.data.begin(), rsp.data.end()});
++					} else {
++						printf("GKAuth: gatekeeper failed (hidl code=%d)\n", (int)rsp.code);
++					}
++				});
++			(void)hwRet;
++		} else {
++			printf("GKAuth: no gatekeeper service\n");
++		}
++		free(gk_pwd_token);
++		Free_Return(false, nullptr, &pwd);
++
++		if (gkResponse.response_code() == GKResponseCode::OK && gkResponse.payload().size() != 0) {
++			const hw_auth_token_t* hwAuthToken =
++				reinterpret_cast<const hw_auth_token_t*>(gkResponse.payload().data());
++			HardwareAuthToken authToken;
++			authToken.timestamp.milliSeconds = betoh64(hwAuthToken->timestamp);
++			authToken.challenge = hwAuthToken->challenge;
++			authToken.userId = hwAuthToken->user_id;
++			authToken.authenticatorId = hwAuthToken->authenticator_id;
++			authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(betoh32(hwAuthToken->authenticator_type));
++			authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
++			printf("GKAuth: token userId=0x%llx authenticatorId=0x%llx type=0x%x ts=%lld\n",
++				(unsigned long long)authToken.userId,
++				(unsigned long long)authToken.authenticatorId,
++				(unsigned)(int)authToken.authenticatorType,
++				(long long)authToken.timestamp.milliSeconds);
++			AIBinder* authzAIBinder = AServiceManager_getService("android.security.authorization");
++			if (authzAIBinder != nullptr) {
++				::ndk::SpAIBinder authBinder(authzAIBinder);
++				auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(authBinder);
++				if (service) {
++					auto r = service->addAuthToken(authToken);
++					if (r.isOk()) {
++						printf("GKAuth: auth token accepted\n");
++						authorized = true;
++					} else {
++						printf("GKAuth: addAuthToken rejected\n");
++					}
++				}
++			}
++		}
++	}
++	closedir(dir);
++	return authorized;
++}
++
++static bool tied_profile_try(const userid_t profile_user, const userid_t parent_user,
++	const std::string& parent_password, std::string& out_credential) {
++	printf("TiedProfile: user %d (parent %d)\n", profile_user, parent_user);
++
++	KeystoreInfo ki;
++	std::string handle = ki.getHandle(profile_user);
++	if (handle.empty()) {
++		printf("TiedProfile: no sp-handle for user %d\n", profile_user);
++		return false;
++	}
++
++	std::string pwd_file = "/data/system_de/" + std::to_string(profile_user) +
++		"/spblob/" + handle + ".profile_pwd";
++	std::string blob;
++	if (!android::base::ReadFileToString(pwd_file, &blob)) {
++		printf("TiedProfile: cannot read %s\n", pwd_file.c_str());
++		return false;
++	}
++	if (blob.size() <= 12) {
++		printf("TiedProfile: %s too short (%zu bytes)\n", pwd_file.c_str(), blob.size());
++		return false;
++	}
++	printf("TiedProfile: %s size=%zu\n", pwd_file.c_str(), blob.size());
++
++	bool authorized = gkauth_from_sp(parent_user);
++	if (!authorized)
++		authorized = gkauth_add_token(parent_user, parent_password);
++	if (!authorized) {
++		printf("TiedProfile: could not authorize keystore, abort\n");
++		return false;
++	}
++
++	std::string alias = "profile_key_name_decrypt_" + std::to_string(profile_user) +
++		"." + handle;
++	printf("TiedProfile: alias=%s\n", alias.c_str());
++
++	::keystore::hidl_vec<uint8_t> iv_vec;
++	iv_vec.setToExternal((unsigned char*)blob.data(), 12);
++	::keystore::hidl_vec<uint8_t> ct_vec;
++	ct_vec.setToExternal((unsigned char*)blob.data() + 12, blob.size() - 12);
++
++	auto begin_params = keymint::AuthorizationSetBuilder()
++		.Authorization(keymint::TAG_ALGORITHM, ::keymint::Algorithm::AES)
++		.Authorization(::keymint::TAG_BLOCK_MODE, ::keymint::BlockMode::GCM)
++		.Padding(::keymint::PaddingMode::NONE)
++		.Authorization(keymint::TAG_PURPOSE, keymint::KeyPurpose::DECRYPT)
++		.Authorization(::keymint::TAG_NONCE, iv_vec)
++		.Authorization(keymint::TAG_MAC_LENGTH, (int32_t)128);
++
++	::ndk::SpAIBinder keystoreBinder(
++		AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
++	auto ks = IKeystoreService::fromBinder(keystoreBinder);
++	if (!ks) {
++		printf("TiedProfile: keystore2 service unavailable\n");
++		return false;
++	}
++
++	ks2::KeyEntryResponse keyEntryResponse;
++	auto rc = ks->getKeyEntry(keystore::keyDescriptor(alias), &keyEntryResponse);
++	if (!rc.isOk()) {
++		printf("TiedProfile: getKeyEntry failed: %s\n", rc.getDescription().c_str());
++		return false;
++	}
++	std::variant<int, ks2::KeyEntryResponse> response = keyEntryResponse;
++	auto keyResponse = std::get<ks2::KeyEntryResponse>(response);
++
++	ks2::CreateOperationResponse opResp;
++	auto begin_rc = keyResponse.iSecurityLevel->createOperation(
++		keyResponse.metadata.key, begin_params.vector_data(), true, &opResp);
++	if (!begin_rc.isOk()) {
++		printf("TiedProfile: createOperation failed: %s\n", begin_rc.getDescription().c_str());
++		return false;
++	}
++
++	std::optional<std::vector<uint8_t>> plaintext;
++	auto fin_rc = opResp.iOperation->finish(ct_vec, {}, &plaintext);
++	if (!fin_rc.isOk() || !plaintext.has_value()) {
++		printf("TiedProfile: finish failed: %s\n", fin_rc.getDescription().c_str());
++		return false;
++	}
++
++	out_credential.assign((const char*)plaintext->data(), plaintext->size());
++	printf("TiedProfile: success, credential %zu bytes\n", out_credential.size());
++	return true;
++}
++
++/* 导出给 recovery 使用：成功返回凭据长度，失败返回 -1 */
++extern "C" int Try_Decrypt_Tied_Profile(const userid_t profile_user, const userid_t parent_user,
++	const char *parent_password, char *out_credential, size_t out_size) {
++	if (!parent_password || !out_credential || out_size == 0)
++		return -1;
++	std::string cred;
++	if (!tied_profile_try(profile_user, parent_user, std::string(parent_password), cred))
++		return -1;
++	if (cred.size() + 1 > out_size) {
++		printf("TiedProfile: credential too large (%zu)\n", cred.size());
++		return -1;
++	}
++	memcpy(out_credential, cred.data(), cred.size());
++	out_credential[cred.size()] = 0;
++	return (int)cred.size();
++}
++
++
++/* [kalpa] 用 SP 派生 gatekeeper 密码并验证，取得与主用户 SID 对应的 auth token。
++ * 对应 AOSP SyntheticPasswordManager.verifyChallenge(gatekeeper, sp, 0, userId)：
++ *   gk_password = deriveSubkey("sp-gk-authentication")
++ *   handle      = /data/system_de/<user>/spblob/0000000000000000.handle
++ */
++
++/* [kalpa] SP800-108 KDF，返回原始字节（AOSP SP800Derive.withContext 的等价实现）。
++ * 注意 TWRP 自带的 PersonalizedHashSP800 返回的是 hex 字符串，不能直接当密码用。 */
++static std::string sp800_derive_raw(const char *label, const char *context,
++	const unsigned char *key, size_t key_size) {
++	HMAC_CTX ctx;
++	HMAC_CTX_init(&ctx);
++	if (!HMAC_Init_ex(&ctx, key, (int)key_size, EVP_sha256(), NULL)) {
++		HMAC_CTX_cleanup(&ctx);
++		printf("SP800: HMAC init failed\n");
++		return std::string();
++	}
++	unsigned int counter = 1;
++	endianswap(&counter);
++	HMAC_Update(&ctx, (const unsigned char*)&counter, 4);
++	HMAC_Update(&ctx, (const unsigned char*)label, strlen(label));
++	const unsigned char divider = 0;
++	HMAC_Update(&ctx, &divider, 1);
++	HMAC_Update(&ctx, (const unsigned char*)context, strlen(context));
++	unsigned int contextDisambiguation = (unsigned int)strlen(context) * 8;
++	endianswap(&contextDisambiguation);
++	HMAC_Update(&ctx, (const unsigned char*)&contextDisambiguation, 4);
++	unsigned int finalValue = 256;
++	endianswap(&finalValue);
++	HMAC_Update(&ctx, (const unsigned char*)&finalValue, 4);
++
++	unsigned char output[SHA256_DIGEST_LENGTH];
++	unsigned int out_size = 0;
++	HMAC_Final(&ctx, output, &out_size);
++	HMAC_CTX_cleanup(&ctx);
++	printf("SP800: raw length=%u\n", out_size);
++	return std::string((const char*)output, out_size);
++}
++
++static bool gkauth_from_sp(const userid_t user_id) {
++	if (keystore::g_parent_sp_len <= 0 || keystore::g_parent_sp_user != (int)user_id) {
++		printf("GKAuth(SP): no cached SP for user %d\n", user_id);
++		return false;
++	}
++
++	std::string handle_path = "/data/system_de/" + std::to_string(user_id) +
++		"/spblob/0000000000000000.handle";
++	std::string handle;
++	if (!android::base::ReadFileToString(handle_path, &handle) || handle.empty()) {
++		printf("GKAuth(SP): cannot read %s\n", handle_path.c_str());
++		return false;
++	}
++	printf("GKAuth(SP): handle %zu bytes\n", handle.size());
++
++	/* 派生 gatekeeper 密码 */
++	std::string gk_password;
++	if (keystore::g_parent_sp_version == 3) {
++		gk_password = sp800_derive_raw("sp-gk-authentication", PERSONALISATION_CONTEXT,
++			keystore::g_parent_sp, (size_t)keystore::g_parent_sp_len);
++	} else {
++		gk_password = PersonalizedHash("sp-gk-authentication",
++			(const char*)keystore::g_parent_sp, keystore::g_parent_sp_len);
++	}
++	if (gk_password.empty()) {
++		printf("GKAuth(SP): derive failed\n");
++		return false;
++	}
++	printf("GKAuth(SP): derived gk password %zu bytes\n", gk_password.size());
++
++	android::hardware::hidl_vec<uint8_t> handle_vec;
++	handle_vec.setToExternal((uint8_t*)handle.data(), handle.size());
++	android::hardware::hidl_vec<uint8_t> pwd_vec;
++	pwd_vec.setToExternal((uint8_t*)gk_password.data(), gk_password.size());
++
++	GKResponse gkResponse;
++	constexpr const char gatekeeperServiceName[] = "android.hardware.gatekeeper.IGatekeeper/default";
++	std::shared_ptr<AidlIGatekeeper> aidl_gk_device;
++	android::sp<android::hardware::gatekeeper::V1_0::IGatekeeper> gk_device;
++	if (AServiceManager_isDeclared(gatekeeperServiceName)) {
++		::ndk::SpAIBinder gkBinder(AServiceManager_waitForService(gatekeeperServiceName));
++		aidl_gk_device = AidlIGatekeeper::fromBinder(gkBinder);
++	}
++	if (!aidl_gk_device)
++		gk_device = ::android::hardware::gatekeeper::V1_0::IGatekeeper::getService();
++
++	if (aidl_gk_device) {
++		/* [kalpa] 先试 AOSP 的 fakeUid(user)，再试裸 user id，看哪个被 HAL 接受 */
++		int uids[2] = { (int)fakeUid(user_id), (int)user_id };
++		bool ok = false;
++		for (int i = 0; i < 2 && !ok; i++) {
++			AidlGatekeeperVerifyResp rsp;
++			auto result = aidl_gk_device->verify(uids[i], 0, handle_vec, pwd_vec, &rsp);
++			printf("GKAuth(SP): verify(uid=%d) -> isOk=%d status=%d timeout=%d desc='%s' ex=%d\n",
++				uids[i], (int)result.isOk(), (int)rsp.statusCode, (int)rsp.timeoutMs,
++				result.getDescription().c_str(), (int)result.getExceptionCode());
++			if (result.isOk() && rsp.statusCode >= AidlIGatekeeper::STATUS_OK) {
++				printf("GKAuth(SP): gatekeeper ok (aidl, uid=%d)\n", uids[i]);
++				gkResponse = GKResponse::ok(authToken2AidlVec(rsp.hardwareAuthToken));
++				ok = true;
++			}
++		}
++		if (!ok) {
++			printf("GKAuth(SP): gatekeeper rejected SP password on both uids\n");
++			return false;
++		}
++	} else if (gk_device) {
++		android::hardware::Return<void> hwRet = gk_device->verify(fakeUid(user_id), 0,
++			handle_vec, pwd_vec,
++			[&gkResponse](const GatekeeperResponse& rsp) {
++				if (rsp.code >= android::hardware::gatekeeper::V1_0::GatekeeperStatusCode::STATUS_OK) {
++					printf("GKAuth(SP): gatekeeper ok (hidl)\n");
++					gkResponse = GKResponse::ok({rsp.data.begin(), rsp.data.end()});
++				} else {
++					printf("GKAuth(SP): gatekeeper failed (hidl code=%d)\n", (int)rsp.code);
++				}
++			});
++		(void)hwRet;
++	} else {
++		printf("GKAuth(SP): no gatekeeper service\n");
++		return false;
++	}
++
++	if (gkResponse.response_code() != GKResponseCode::OK || gkResponse.payload().size() == 0) {
++		printf("GKAuth(SP): no token in response\n");
++		return false;
++	}
++
++	const hw_auth_token_t* hwAuthToken =
++		reinterpret_cast<const hw_auth_token_t*>(gkResponse.payload().data());
++	HardwareAuthToken authToken;
++	authToken.timestamp.milliSeconds = betoh64(hwAuthToken->timestamp);
++	authToken.challenge = hwAuthToken->challenge;
++	authToken.userId = hwAuthToken->user_id;
++	authToken.authenticatorId = hwAuthToken->authenticator_id;
++	authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(betoh32(hwAuthToken->authenticator_type));
++	authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
++	printf("GKAuth(SP): token userId=0x%llx type=0x%x\n",
++		(unsigned long long)authToken.userId, (unsigned)(int)authToken.authenticatorType);
++
++	AIBinder* authzAIBinder = AServiceManager_getService("android.security.authorization");
++	if (authzAIBinder == nullptr) {
++		printf("GKAuth(SP): no authorization service\n");
++		return false;
++	}
++	::ndk::SpAIBinder authBinder(authzAIBinder);
++	auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(authBinder);
++	if (!service) {
++		printf("GKAuth(SP): cannot get authorization iface\n");
++		return false;
++	}
++	auto r = service->addAuthToken(authToken);
++	if (!r.isOk()) {
++		printf("GKAuth(SP): addAuthToken rejected\n");
++		return false;
++	}
++	printf("GKAuth(SP): auth token accepted\n");
++	return true;
++}
++
+ }
+--- system/vold/Decrypt.h.bak-tiedprofile	2026-12-01 22:20:29.187924372 +0800
++++ system/vold/Decrypt.h	2026-12-01 22:32:34.328461659 +0800
+@@ -38,6 +38,10 @@
+     int Get_Password_Type(const userid_t user_id, std::string& filename);
+     bool Decrypt_DE();
+     bool Decrypt_User(const userid_t user_id, const std::string& Password);
++    // [kalpa] 解与父用户共用锁屏凭据的副用户（小米分身 / XSpace 等）
++    // 成功返回凭据长度并写入 out_credential，失败返回 -1
++    int Try_Decrypt_Tied_Profile(const userid_t profile_user, const userid_t parent_user,
++        const char *parent_password, char *out_credential, size_t out_size);
+ }
+ }
+ __END_DECLS
+--- bootable/recovery/partitionmanager.cpp.bak-tiedprofile	2026-12-01 22:20:29.189689670 +0800
++++ bootable/recovery/partitionmanager.cpp	2026-12-01 22:32:36.753475030 +0800
+@@ -2386,6 +2386,18 @@
+ 
+ 					int tmp_user_id = atoi((*iter).userId.c_str());
+ 					gui_msg(Msg("decrypting_user_fbe=Attempting to decrypt FBE for user {1}...")(tmp_user_id));
++					// [kalpa] 先走"联动 profile"路径：用父用户密码取 auth token，
++					// 再解该用户在 keystore 里存的凭据（小米分身 XSpace 等场景）
++					{
++						char tied_cred[256] = {0};
++						int tied_len = android::keystore::Try_Decrypt_Tied_Profile(tmp_user_id, user_id,
++							Password.c_str(), tied_cred, sizeof(tied_cred));
++						if (tied_len > 0 && android::keystore::Decrypt_User(tmp_user_id, std::string(tied_cred, tied_len))) {
++							gui_msg(Msg("decrypt_user_success_fbe=User {1} Decrypted Successfully")(tmp_user_id));
++							Mark_User_Decrypted(tmp_user_id);
++							continue;
++						}
++					}
+ 					if (android::keystore::Decrypt_User(tmp_user_id, Password) ||
+ 					(Password != "!" && android::keystore::Decrypt_User(tmp_user_id, "!"))) { // "!" means default password
+ 						gui_msg(Msg("decrypt_user_success_fbe=User {1} Decrypted Successfully")(tmp_user_id));

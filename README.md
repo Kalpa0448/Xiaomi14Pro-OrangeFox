@@ -8,6 +8,20 @@
 
 已知问题：主题按 1080×1920 设计，设备屏幕为 1440×3200，纵横缩放比分别为 1.33 与 1.67，图标存在轻微错位（电池图标右侧多出色块、滑块旁露出相邻帧）。仅影响显示，不影响功能。
 
+## 已知限制
+
+分身空间（XSpace，user 999）的数据无法在 recovery 内解密。
+
+副用户的 FBE 密钥与主用户相互独立。与主用户共用锁屏的分身，其凭据由系统用 keystore 中的 `profile_key_name_decrypt_<user>.<handle>` 加密后保存在 `/data/system_de/<user>/spblob/<handle>.profile_pwd`。解密流程需要先取到与主用户 SID 对应的 auth token，再解开该文件。实测该机型（HyperOS 4，vendor A14）的 gatekeeper HAL 在 recovery 环境下拒绝基于 SP 的验证（返回 `EX_SERVICE_SPECIFIC -1`），因此这条路径走不通。
+
+需要分身数据时，在系统内用 root 读取：
+
+```bash
+su -c "tar -C /data/user/999 -czf /sdcard/user999.tar.gz ."
+```
+
+实验性补丁保留在 `patches/tied-profile-decrypt.patch`，供后续研究。
+
 ## 编译基线
 
 Recovery 需与 vendor 版本对齐，而非 system 版本。本机 system 为 Android 16（SDK 36），vendor 为 Android 14（SDK 34），因此采用 fox_14.1。
